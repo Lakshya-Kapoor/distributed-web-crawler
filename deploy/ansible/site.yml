@@ -1,0 +1,29 @@
+# Full provisioning of the deployment machine:
+#   cd deploy/ansible && ansible-playbook site.yml -K
+# Individual layers can be run with --tags (host, cluster, platform, jenkins).
+- name: Prepare the host (packages, container runtime, Kubernetes tooling)
+  hosts: deploy_hosts
+  roles:
+    - { role: common, tags: [host] }
+    - { role: docker, tags: [host] }
+    - { role: k8s_tools, tags: [host] }
+
+- name: Kubernetes cluster (minikube, KEDA, namespaces, deployer RBAC)
+  hosts: deploy_hosts
+  roles:
+    - { role: minikube, tags: [cluster] }
+    - { role: keda, tags: [cluster] }
+    - { role: cluster_bootstrap, tags: [cluster, jenkins] }
+
+- name: Platform services (ELK, Vault, log shipping, dashboards)
+  hosts: deploy_hosts
+  roles:
+    - { role: platform_stack, tags: [platform] }
+    - { role: vault_bootstrap, tags: [platform, vault] }
+    - { role: logging_agent, tags: [platform, logging, filebeat] }
+    - { role: kibana_dashboards, tags: [platform, logging, dashboards] }
+
+- name: Jenkins pipeline job
+  hosts: deploy_hosts
+  roles:
+    - { role: jenkins_job, tags: [jenkins] }

@@ -1,0 +1,49 @@
+{
+  "index_patterns": ["crawler-logs-*"],
+  "priority": 200,
+  "template": {
+    "settings": { "number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "5s" },
+    "mappings": {
+      "dynamic_templates": [
+        { "app_strings": { "path_match": "app.*", "match_mapping_type": "string",
+                           "mapping": { "type": "keyword", "ignore_above": 2048 } } }
+      ],
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "message": { "type": "text" },
+        "app": {
+          "properties": {
+            "ts": { "type": "date" },
+            "event": { "type": "keyword" },
+            "level": { "type": "keyword" },
+            "service": { "type": "keyword" },
+            "version": { "type": "keyword" },
+            "pod": { "type": "keyword" },
+            "worker_id": { "type": "keyword" },
+            "job_id": { "type": "long" },
+            "parent_job_id": { "type": "long" },
+            "submission_id": { "type": "keyword" },
+            "url": { "type": "keyword", "ignore_above": 2048 },
+            "domain": { "type": "keyword" },
+            "attempt": { "type": "integer" },
+            "http_status": { "type": "integer" },
+            "duration_ms": { "type": "float" },
+            "request_time_s": { "type": "float" },
+            "retry_in_s": { "type": "float" },
+            "count": { "type": "long" },
+            "accepted": { "type": "long" },
+            "duplicates": { "type": "long" },
+            "invalid": { "type": "long" },
+            "in_flight": { "type": "long" },
+            "links_count": { "type": "long" },
+            "error": { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+            "title": { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+            "stack": { "type": "text" },
+            "until": { "type": "date" },
+            "partitions": { "type": "integer" }
+          }
+        }
+      }
+    }
+  }
+}

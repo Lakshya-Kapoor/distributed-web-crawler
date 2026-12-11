@@ -1,0 +1,21 @@
+- name: Install base packages
+  become: true
+  ansible.builtin.apt:
+    name: [curl, jq, git, ca-certificates, gnupg, conntrack, openssl, python3-venv]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Read vm.max_map_count
+  ansible.builtin.command: sysctl -n vm.max_map_count
+  register: max_map_count
+  changed_when: false
+
+- name: Raise vm.max_map_count for Elasticsearch
+  become: true
+  ansible.posix.sysctl:
+    name: vm.max_map_count
+    value: "262144"
+    sysctl_file: /etc/sysctl.d/99-elasticsearch.conf
+    reload: true
+  when: max_map_count.stdout | int < 262144

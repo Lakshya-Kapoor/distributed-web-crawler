@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ crawler_namespace }}
+  labels: { app.kubernetes.io/part-of: distributed-crawler }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ logging_namespace }}
+---
+# Identity Jenkins deploys with: full control inside the app namespace only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jenkins-deployer
+  namespace: {{ crawler_namespace }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: jenkins-deployer-token
+  namespace: {{ crawler_namespace }}
+  annotations:
+    kubernetes.io/service-account.name: jenkins-deployer
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-deployer-admin
+  namespace: {{ crawler_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: ServiceAccount
+    name: jenkins-deployer
+    namespace: {{ crawler_namespace }}
+---
+# KEDA's CRDs are not part of the built-in "admin" role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: keda-scaledobjects
+  namespace: {{ crawler_namespace }}
+rules:
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects", "triggerauthentications"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-deployer-keda
+  namespace: {{ crawler_namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: keda-scaledobjects
+subjects:
+  - kind: ServiceAccount
+    name: jenkins-deployer
+    namespace: {{ crawler_namespace }}
+---
+# deploy.sh checks that the namespace exists.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: crawler-namespace-reader
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["{{ crawler_namespace }}"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jenkins-deployer-namespace-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: crawler-namespace-reader
+subjects:
+  - kind: ServiceAccount
+    name: jenkins-deployer
+    namespace: {{ crawler_namespace }}

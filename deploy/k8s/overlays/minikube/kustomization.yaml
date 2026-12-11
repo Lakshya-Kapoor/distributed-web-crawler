@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Single-node minikube: demo-friendly timings (faster lease recovery when a worker is killed).
+resources:
+  - ../../base
+
+configMapGenerator:
+  - name: crawler-config
+    behavior: merge
+    literals:
+      - LEASE_SECONDS=20

@@ -1,0 +1,71 @@
+- name: Read the minikube IP
+  ansible.builtin.command: minikube ip
+  register: minikube_ip_cmd
+  changed_when: false
+
+- name: Apply namespaces and deployer RBAC
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: "{{ lookup('ansible.builtin.template', 'bootstrap.yaml.j2') }}"
+  register: bootstrap_apply
+  changed_when: "' created' in bootstrap_apply.stdout or ' configured' in bootstrap_apply.stdout"
+
+- name: Wait for the deployer token to be issued
+  ansible.builtin.command: >-
+    kubectl -n {{ crawler_namespace }} get secret jenkins-deployer-token -o jsonpath={.data.token}
+  register: token_b64
+  until: token_b64.stdout | length > 0
+  retries: 15
+  delay: 2
+  changed_when: false
+  no_log: true
+
+- name: Read the cluster CA
+  ansible.builtin.command: >-
+    kubectl -n {{ crawler_namespace }} get secret jenkins-deployer-token -o jsonpath={.data.ca\.crt}
+  register: ca_b64
+  changed_when: false
+
+- name: Check whether the Jenkins user exists
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ jenkins_user }}"
+    fail_key: false
+
+- name: Install the kubeconfig for Jenkins
+  when: ansible_facts.getent_passwd[jenkins_user]
+  become: true
+  block:
+    - name: Create {{ jenkins_home }}/.kube
+      ansible.builtin.file:
+        path: "{{ jenkins_home }}/.kube"
+        state: directory
+        owner: "{{ jenkins_user }}"
+        group: "{{ jenkins_user }}"
+        mode: "0700"
+    - name: Write the scoped kubeconfig
+      ansible.builtin.template:
+        src: kubeconfig.j2
+        dest: "{{ jenkins_home }}/.kube/config"
+        owner: "{{ jenkins_user }}"
+        group: "{{ jenkins_user }}"
+        mode: "0600"
+      vars:
+        minikube_ip: "{{ minikube_ip_cmd.stdout | trim }}"
+        deployer_token: "{{ token_b64.stdout | b64decode }}"
+        deployer_ca: "{{ ca_b64.stdout }}"
+      no_log: true
+    - name: Verify Jenkins can deploy into {{ crawler_namespace }}
+      become_user: "{{ jenkins_user }}"
+      environment: { KUBECONFIG: "{{ jenkins_home }}/.kube/config" }
+      ansible.builtin.command: kubectl auth can-i create deployments -n {{ crawler_namespace }}
+      register: can_deploy
+      changed_when: false
+      failed_when: can_deploy.stdout != 'yes'
+    - name: Verify Jenkins cannot touch other namespaces
+      become_user: "{{ jenkins_user }}"
+      environment: { KUBECONFIG: "{{ jenkins_home }}/.kube/config" }
+      ansible.builtin.command: kubectl auth can-i create deployments -n kube-system
+      register: cannot_escape
+      changed_when: false
+      failed_when: cannot_escape.stdout != 'no'

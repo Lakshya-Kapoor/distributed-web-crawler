@@ -1,0 +1,66 @@
+# Host-side platform services (ARCHITECTURE.md §2): ELK for logs, HashiCorp Vault for secrets.
+# Managed by Ansible (role platform_stack). Only Logstash's Beats port is reachable from
+# the cluster; everything else listens on 127.0.0.1.
+name: crawler-platform
+
+services:
+  elasticsearch:
+    image: elasticsearch:8.19.26
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"   # bound to localhost only; see ARCHITECTURE.md §10
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+      cluster.routing.allocation.disk.watermark.low: 95%
+      cluster.routing.allocation.disk.watermark.high: 97%
+      cluster.routing.allocation.disk.watermark.flood_stage: 98%
+    ports: ["127.0.0.1:9200:9200"]
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  logstash:
+    image: logstash:8.19.26
+    environment:
+      LS_JAVA_OPTS: -Xms384m -Xmx384m
+      XPACK_MONITORING_ENABLED: "false"
+      PIPELINE_WORKERS: "2"
+    ports: ["5044:5044"]
+    volumes:
+      - ../../observability/logstash/pipeline:/usr/share/logstash/pipeline:ro
+    mem_limit: 1g
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+  kibana:
+    image: kibana:8.19.26
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      TELEMETRY_OPTIN: "false"
+      SERVER_PUBLICBASEURL: http://localhost:5601
+    ports: ["127.0.0.1:5601:5601"]
+    mem_limit: 1g
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+  vault:
+    image: hashicorp/vault:2.1.2
+    command: ["server"]
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports: ["127.0.0.1:8200:8200"]
+    volumes:
+      - ./vault/config.hcl:/vault/config/config.hcl:ro
+      - vaultdata:/vault/file
+    restart: unless-stopped
+
+volumes:
+  esdata:
+  vaultdata:

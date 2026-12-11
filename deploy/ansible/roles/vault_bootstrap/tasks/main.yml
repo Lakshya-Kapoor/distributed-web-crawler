@@ -1,0 +1,152 @@
+# Initialise + unseal Vault, store application secrets, and give Jenkins a read-only AppRole.
+- name: Read Vault init status
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/init"
+  register: vault_init_status
+
+- name: Initialise Vault (1 key share; single-node project setup)
+  when: not vault_init_status.json.initialized
+  block:
+    - name: Run init
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/sys/init"
+        method: PUT
+        body: { secret_shares: 1, secret_threshold: 1 }
+        body_format: json
+      register: vault_init
+      no_log: true
+    - name: Save unseal key and root token (gitignored, mode 0600)
+      ansible.builtin.copy:
+        content: "{{ vault_init.json | to_nice_json }}"
+        dest: "{{ vault_init_file }}"
+        mode: "0600"
+      no_log: true
+
+- name: Load Vault init material
+  ansible.builtin.set_fact:
+    vault_keys: "{{ lookup('ansible.builtin.file', vault_init_file) | from_json }}"
+  no_log: true
+
+- name: Read seal status
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/seal-status"
+  register: vault_seal
+
+- name: Unseal Vault
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/unseal"
+    method: PUT
+    body: { key: "{{ vault_keys['keys_base64'][0] }}" }
+    body_format: json
+  when: vault_seal.json.sealed
+  no_log: true
+
+- name: List secret engines
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/mounts"
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+  register: vault_mounts
+  no_log: true
+
+- name: Enable KV v2 at secret/
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/mounts/secret"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    body: { type: kv, options: { version: "2" } }
+    body_format: json
+    status_code: [200, 204]
+  when: "'secret/' not in vault_mounts.json.data"
+  no_log: true
+
+- name: Read the current PostgreSQL secret
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/secret/data/crawler/postgres"
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    status_code: [200, 404]
+  register: pg_secret
+  no_log: true
+
+- name: Store the PostgreSQL credentials
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/secret/data/crawler/postgres"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    body: { data: { username: crawler, password: "{{ crawler_postgres_password }}" } }
+    body_format: json
+  when: pg_secret.status == 404 or pg_secret.json.data.data.password != crawler_postgres_password
+  no_log: true
+
+- name: Policy allowing read-only access to crawler secrets
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/policies/acl/jenkins-crawler"
+    method: PUT
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    body: { policy: 'path "secret/data/crawler/*" { capabilities = ["read"] }' }
+    body_format: json
+    status_code: [200, 204]
+  changed_when: false
+  no_log: true
+
+- name: List auth methods
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/auth"
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+  register: vault_auth
+  no_log: true
+
+- name: Enable AppRole auth
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/auth/approle"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    body: { type: approle }
+    body_format: json
+    status_code: [200, 204]
+  when: "'approle/' not in vault_auth.json.data"
+  no_log: true
+
+- name: AppRole for Jenkins
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/auth/approle/role/jenkins"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+    body: { token_policies: [jenkins-crawler], token_ttl: 1h, token_max_ttl: 4h, secret_id_ttl: 0 }
+    body_format: json
+    status_code: [200, 204]
+  changed_when: false
+  no_log: true
+
+- name: Check for an existing Jenkins AppRole credential file
+  ansible.builtin.stat:
+    path: "{{ jenkins_approle_file }}"
+  register: approle_file
+
+- name: Issue the Jenkins AppRole credentials
+  when: not approle_file.stat.exists
+  block:
+    - name: Read role_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/jenkins/role-id"
+        headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+      register: role_id
+      no_log: true
+    - name: Generate secret_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/jenkins/secret-id"
+        method: POST
+        headers: { X-Vault-Token: "{{ vault_keys.root_token }}" }
+      register: secret_id
+      no_log: true
+    - name: Save them for the Jenkins credential "vault-approle" (gitignored, mode 0600)
+      ansible.builtin.copy:
+        content: "{{ {'role_id': role_id.json.data.role_id, 'secret_id': secret_id.json.data.secret_id} | to_nice_json }}"
+        dest: "{{ jenkins_approle_file }}"
+        mode: "0600"
+      no_log: true
+
+- name: Where to find the Jenkins AppRole credentials
+  ansible.builtin.debug:
+    msg: >-
+      Add a Jenkins credential of kind "Vault App Role Credential" with ID "vault-approle"
+      using role_id / secret_id from {{ jenkins_approle_file }} (see docs/JENKINS_SETUP.md).

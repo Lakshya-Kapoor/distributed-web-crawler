@@ -1,0 +1,55 @@
+# Runs only when an admin user + API token are available (add them to group_vars/all/vault.yml as
+# vault_jenkins_admin_user / vault_jenkins_api_token). Otherwise follow docs/JENKINS_SETUP.md.
+- name: Skip when no Jenkins API token is configured
+  ansible.builtin.meta: end_role
+  when: vault_jenkins_api_token is not defined or vault_jenkins_admin_user is not defined
+
+- name: Load the Vault AppRole for Jenkins
+  ansible.builtin.set_fact:
+    approle: "{{ lookup('ansible.builtin.file', jenkins_approle_file) | from_json }}"
+  no_log: true
+
+- name: Check for the vault-approle credential
+  ansible.builtin.uri:
+    url: "{{ jenkins_url }}/credentials/store/system/domain/_/credential/vault-approle/api/json"
+    user: "{{ vault_jenkins_admin_user }}"
+    password: "{{ vault_jenkins_api_token }}"
+    force_basic_auth: true
+    status_code: [200, 404]
+  register: cred_check
+  no_log: true
+
+- name: Create the vault-approle credential
+  ansible.builtin.uri:
+    url: "{{ jenkins_url }}/credentials/store/system/domain/_/createCredentials"
+    method: POST
+    user: "{{ vault_jenkins_admin_user }}"
+    password: "{{ vault_jenkins_api_token }}"
+    force_basic_auth: true
+    headers: { Content-Type: application/xml }
+    body: "{{ lookup('ansible.builtin.template', 'vault-credential.xml.j2') }}"
+    status_code: [200, 302]
+  when: cred_check.status == 404
+  no_log: true
+
+- name: Check for the pipeline job
+  ansible.builtin.uri:
+    url: "{{ jenkins_url }}/job/{{ jenkins_job_name }}/api/json"
+    user: "{{ vault_jenkins_admin_user }}"
+    password: "{{ vault_jenkins_api_token }}"
+    force_basic_auth: true
+    status_code: [200, 404]
+  register: job_check
+  no_log: true
+
+- name: Create or update the pipeline job
+  ansible.builtin.uri:
+    url: "{{ jenkins_url }}/{{ 'createItem?name=' + jenkins_job_name if job_check.status == 404 else 'job/' + jenkins_job_name + '/config.xml' }}"
+    method: POST
+    user: "{{ vault_jenkins_admin_user }}"
+    password: "{{ vault_jenkins_api_token }}"
+    force_basic_auth: true
+    headers: { Content-Type: application/xml }
+    body: "{{ lookup('ansible.builtin.template', 'job.xml.j2') }}"
+    status_code: [200, 302]
+  no_log: true

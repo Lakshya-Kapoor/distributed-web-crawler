@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crawler-worker
+  labels: { app: crawler-worker, tier: app }
+spec:
+  # replicas are owned by the KEDA ScaledObject below
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app: crawler-worker }
+  template:
+    metadata:
+      labels: { app: crawler-worker, tier: app }
+    spec:
+      enableServiceLinks: false
+      # SIGTERM -> stop polling, finish in-flight jobs (DRAIN_TIMEOUT_S), commit, leave the group.
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: worker
+          image: lakshyakapoor/crawler-worker
+          ports:
+            - name: health
+              containerPort: 8081
+          envFrom:
+            - configMapRef: { name: crawler-config }
+            - secretRef: { name: crawler-secrets }
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: DB_POOL_MAX
+              value: "6"
+          readinessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+---
+# Scales crawler-worker on the consumer lag of group "crawler-workers" on topic "crawl.jobs".
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: crawler-worker
+  labels: { app: crawler-worker, tier: app }
+spec:
+  scaleTargetRef:
+    name: crawler-worker
+  # pollingInterval/cooldownPeriod only matter when scaling to zero; with min 1 the HPA
+  # (driven by KEDA's external metric) handles timing via the behavior below.
+  minReplicaCount: 1
+  maxReplicaCount: 8          # == partitions of crawl.jobs; more consumers would sit idle
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - { type: Pods, value: 4, periodSeconds: 15 }
+        scaleDown:
+          stabilizationWindowSeconds: 60
+          policies:
+            - { type: Pods, value: 2, periodSeconds: 30 }
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.crawler.svc.cluster.local:9092
+        consumerGroup: crawler-workers
+        topic: crawl.jobs
+        lagThreshold: "20"
+        activationLagThreshold: "5"
+        offsetResetPolicy: earliest
+        allowIdleConsumers: "false"

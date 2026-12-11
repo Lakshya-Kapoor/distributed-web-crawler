@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The namespace itself (and RBAC for Jenkins) is created by Ansible (role: cluster_bootstrap),
+# so the deployer only needs namespace-scoped permissions.
+namespace: crawler
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: distributed-crawler
+    includeSelectors: false
+
+resources:
+  - data/postgres.yaml
+  - data/kafka.yaml
+  - app/api.yaml
+  - app/scheduler.yaml
+  - app/worker.yaml
+  - app/testsite.yaml
+  - app/frontend.yaml
+
+configMapGenerator:
+  - name: crawler-config
+    envs: [config.env]
+    options:
+      labels: { tier: data }   # applied in the first (data) phase of deploy.sh
+  - name: kafka-scripts
+    files: [data/create-topics.sh]
+    options:
+      labels: { tier: data }
+
+# Tags are overwritten per build by deploy/k8s/deploy.sh (never "latest").
+images:
+  - name: lakshyakapoor/crawler-api
+    newTag: unset
+  - name: lakshyakapoor/crawler-scheduler
+    newTag: unset
+  - name: lakshyakapoor/crawler-worker
+    newTag: unset
+  - name: lakshyakapoor/crawler-testsite
+    newTag: unset
+  - name: lakshyakapoor/crawler-frontend
+    newTag: unset

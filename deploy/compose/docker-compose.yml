@@ -62,7 +62,7 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       JOB_PARTITIONS: 8
     volumes:
-      - ../k8s/base/kafka/create-topics.sh:/create-topics.sh:ro
+      - ../k8s/base/data/create-topics.sh:/create-topics.sh:ro
     entrypoint: ["/bin/sh", "/create-topics.sh"]
     restart: "no"
 

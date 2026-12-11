@@ -28,3 +28,5 @@ deploy/ansible/files/vault-init.json
 # Course material
 *.pdf
 reports/
+deploy/k8s/.build/
+deploy/ansible/files/jenkins-approle.json

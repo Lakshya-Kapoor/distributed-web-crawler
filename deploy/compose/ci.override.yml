@@ -1,0 +1,5 @@
+# CI variant of the Compose stack: nothing is published on host ports, so several builds
+# (or a developer's local stack) can run side by side.
+services:
+  frontend:
+    ports: !reset []

@@ -1,0 +1,23 @@
+- name: Import data view, saved searches and dashboards
+  ansible.builtin.uri:
+    url: "{{ kibana_url }}/api/saved_objects/_import?overwrite=true"
+    method: POST
+    headers: { kbn-xsrf: "true" }
+    body_format: form-multipart
+    body:
+      file:
+        filename: "{{ project_root }}/observability/kibana/crawler-dashboards.ndjson"
+        mime_type: application/ndjson
+    return_content: true
+  register: kibana_import
+  failed_when: kibana_import.status != 200 or not kibana_import.json.success
+  changed_when: false
+
+- name: Make crawler-logs-* the default data view
+  ansible.builtin.uri:
+    url: "{{ kibana_url }}/api/data_views/default"
+    method: POST
+    headers: { kbn-xsrf: "true" }
+    body: { data_view_id: crawler-logs, force: true }
+    body_format: json
+  changed_when: false

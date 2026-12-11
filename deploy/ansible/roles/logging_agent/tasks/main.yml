@@ -1,0 +1,8 @@
+- name: Deploy Filebeat (DaemonSet) shipping cluster logs to Logstash
+  ansible.builtin.command: kubectl apply -f {{ project_root }}/observability/filebeat/filebeat.yaml
+  register: filebeat_apply
+  changed_when: "' created' in filebeat_apply.stdout or ' configured' in filebeat_apply.stdout"
+
+- name: Wait for Filebeat to be ready
+  ansible.builtin.command: kubectl -n {{ logging_namespace }} rollout status daemonset/filebeat --timeout=180s
+  changed_when: false

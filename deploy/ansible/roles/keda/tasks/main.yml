@@ -1,0 +1,15 @@
+- name: Add the KEDA chart repository
+  kubernetes.core.helm_repository:
+    name: kedacore
+    repo_url: https://kedacore.github.io/charts
+
+- name: Install KEDA {{ keda_chart_version }}
+  kubernetes.core.helm:
+    name: keda
+    chart_ref: kedacore/keda
+    chart_version: "{{ keda_chart_version }}"
+    release_namespace: keda
+    create_namespace: true
+    update_repo_cache: true
+    wait: true
+    wait_timeout: 5m

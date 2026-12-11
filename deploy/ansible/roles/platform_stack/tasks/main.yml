@@ -1,0 +1,40 @@
+- name: Start Elasticsearch, Logstash, Kibana and Vault
+  community.docker.docker_compose_v2:
+    project_src: "{{ platform_compose_file | dirname }}"
+    files: ["{{ platform_compose_file | basename }}"]
+    state: present
+    wait: false
+
+- name: Wait for Elasticsearch
+  ansible.builtin.uri:
+    url: "{{ elasticsearch_url }}/_cluster/health"
+    return_content: true
+  register: es_health
+  until: es_health.status == 200 and es_health.json.status in ['green', 'yellow']
+  retries: 60
+  delay: 5
+
+- name: Install the crawler-logs index template
+  ansible.builtin.uri:
+    url: "{{ elasticsearch_url }}/_index_template/crawler-logs"
+    method: PUT
+    body: "{{ lookup('ansible.builtin.file', project_root + '/observability/elasticsearch/index-template.json') }}"
+    body_format: json
+
+- name: Wait for Kibana
+  ansible.builtin.uri:
+    url: "{{ kibana_url }}/api/status"
+    return_content: true
+  register: kibana_status
+  until: kibana_status.status == 200 and kibana_status.json.status.overall.level == 'available'
+  retries: 60
+  delay: 5
+
+- name: Wait for Vault's API
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/health"
+    status_code: [200, 429, 472, 473, 501, 503]
+  register: vault_health
+  until: vault_health.status in [200, 429, 472, 473, 501, 503]
+  retries: 30
+  delay: 2

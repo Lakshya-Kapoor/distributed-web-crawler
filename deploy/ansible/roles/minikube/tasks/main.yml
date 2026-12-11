@@ -1,0 +1,38 @@
+- name: Read minikube status
+  ansible.builtin.command: minikube status --format {{ '{{.Host}}/{{.APIServer}}' }}
+  register: minikube_status
+  changed_when: false
+  failed_when: false
+
+- name: Start minikube (Kubernetes {{ kubernetes_version }})
+  ansible.builtin.command: >-
+    minikube start --driver=docker --container-runtime=docker
+    --kubernetes-version={{ kubernetes_version }}
+    --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }} --disk-size={{ minikube_disk_size }}
+    --addons={{ minikube_addons | join(',') }}
+  when: minikube_status.stdout != 'Running/Running'
+
+- name: Ensure addons are enabled
+  ansible.builtin.command: minikube addons enable {{ item }}
+  loop: "{{ minikube_addons }}"
+  changed_when: false
+
+- name: Wait for the node to be Ready
+  ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=180s
+  changed_when: false
+
+- name: Read the minikube IP
+  ansible.builtin.command: minikube ip
+  register: minikube_ip_cmd
+  changed_when: false
+
+- name: Remember the minikube IP
+  ansible.builtin.set_fact:
+    minikube_ip: "{{ minikube_ip_cmd.stdout | trim }}"
+
+- name: Map {{ ingress_host }} to the cluster ingress
+  become: true
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '\s{{ ingress_host | regex_escape }}$'
+    line: "{{ minikube_ip }} {{ ingress_host }}"

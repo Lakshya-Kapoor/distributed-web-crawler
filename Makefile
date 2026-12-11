@@ -36,6 +36,6 @@ unit-test: ## Run every unit test suite inside its Docker test stage
 
 itest: env ## Run integration tests against the running local stack
 	mkdir -p reports
-	$(COMPOSE) --profile test run --rm --build -v $(CURDIR)/reports:/reports itest
+	$(COMPOSE) --profile test run --rm --build --user "$$(id -u):$$(id -g)" -v $(CURDIR)/reports:/reports itest
 
 test: unit-test itest ## Unit + integration tests

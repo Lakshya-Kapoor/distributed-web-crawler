@@ -1,0 +1,33 @@
+- name: Check for an existing Docker engine
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: docker_bin
+
+- name: Install Docker engine and Compose plugin (Ubuntu packages)
+  become: true
+  ansible.builtin.apt:
+    name: [docker.io, docker-compose-v2]
+    state: present
+  when: not docker_bin.stat.exists
+
+- name: Ensure Docker is running and enabled
+  become: true
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Check whether the Jenkins user exists
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ jenkins_user }}"
+    fail_key: false
+
+- name: Allow the operator and Jenkins to use Docker
+  become: true
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: docker
+    append: true
+  loop: "{{ [crawler_user] + ([jenkins_user] if ansible_facts.getent_passwd[jenkins_user] else []) }}"
+  notify: Restart Jenkins

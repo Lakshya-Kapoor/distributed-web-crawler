@@ -1,0 +1,36 @@
+# Repository root on the managed host (playbooks live in deploy/ansible).
+project_root: "{{ playbook_dir | dirname | dirname }}"
+crawler_user: "{{ ansible_user_id }}"
+jenkins_user: jenkins
+jenkins_home: /var/lib/jenkins
+
+# Pinned tool versions (KEDA 2.21 is tested against Kubernetes 1.34-1.36).
+kubernetes_version: v1.36.4
+kubectl_version: v1.36.4
+minikube_version: v1.39.0
+helm_version: v4.3.3
+keda_chart_version: 2.21.1
+
+minikube_cpus: 4
+minikube_memory_mb: 5632
+minikube_disk_size: 30g
+minikube_addons: [ingress, metrics-server]
+
+crawler_namespace: crawler
+logging_namespace: logging
+ingress_host: crawler.local
+
+platform_compose_file: "{{ project_root }}/deploy/platform/docker-compose.yml"
+elasticsearch_url: http://127.0.0.1:9200
+kibana_url: http://127.0.0.1:5601
+vault_addr: http://127.0.0.1:8200
+vault_init_file: "{{ project_root }}/deploy/ansible/files/vault-init.json"
+jenkins_approle_file: "{{ project_root }}/deploy/ansible/files/jenkins-approle.json"
+
+# From the encrypted group_vars/all/vault.yml
+crawler_postgres_password: "{{ vault_crawler_postgres_password }}"
+
+# Optional: create the Jenkins pipeline job through the Jenkins API (role jenkins_job).
+# Put jenkins_admin_user / jenkins_api_token in vault.yml to enable it.
+jenkins_url: http://127.0.0.1:8080
+github_repo_url: https://github.com/Lakshya-Kapoor/distributed-web-crawler.git

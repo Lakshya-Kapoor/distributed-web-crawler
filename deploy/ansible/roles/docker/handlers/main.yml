@@ -1,0 +1,6 @@
+- name: Restart Jenkins
+  become: true
+  ansible.builtin.service:
+    name: jenkins
+    state: restarted
+  when: ansible_facts.getent_passwd[jenkins_user] | default(none)
