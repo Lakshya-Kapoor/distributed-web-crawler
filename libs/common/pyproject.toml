@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crawler-common"
+version = "1.0.0"
+description = "Shared code for the distributed crawler services"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "asyncpg==0.32.0",
+    "aiokafka==0.15.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["crawler_common*"]

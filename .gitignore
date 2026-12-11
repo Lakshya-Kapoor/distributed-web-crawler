@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Node
+node_modules/
+services/frontend/dist/
+coverage/
+
+# Env / secrets
+.env
+*.secret
+deploy/ansible/.vault_pass
+deploy/ansible/group_vars/all/vault_unencrypted.yml
+deploy/ansible/files/vault-init.json
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Course material
+*.pdf
+reports/

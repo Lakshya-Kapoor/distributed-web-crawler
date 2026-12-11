@@ -1,0 +1,12 @@
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/node_modules
+**/dist
+.venv
+.git
+.env
+docs
+deploy/ansible
+observability
+*.pdf
