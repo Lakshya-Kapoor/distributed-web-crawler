@@ -4,16 +4,16 @@ Companion to [ARCHITECTURE.md](ARCHITECTURE.md). Each phase ends with a verifiab
 
 ## Phase overview
 
-| Phase | Deliverable | Exit criterion |
-|---|---|---|
-| 0. Repo skeleton | Layout, `.gitignore`, Makefile, README, docs; git init + push to `main` | Webhook delivery reaches Jenkins (job may be a no-op) |
-| 1. Core app on Docker Compose | libs/common, migrations, scheduler, worker, api, testsite, frontend | `make up` → submit 1 000 testsite URLs in UI → all COMPLETED with titles; duplicates counted |
-| 2. Tests | Unit + integration suites | `make test` green; integration proves claim race, dedup, idempotent persist, lease recovery, DLQ |
-| 3. Ansible bootstrap | Roles from ARCHITECTURE §12 | `ansible-playbook site.yml -K --ask-vault-pass` on this machine yields: minikube up, KEDA running, ELK + Vault up, `sudo -u jenkins kubectl get nodes` works |
-| 4. Kubernetes deploy | Kustomize base/overlays, ScaledObject, HPA, Ingress, kafka-init/migrate Jobs | `kubectl apply -k deploy/k8s/overlays/minikube` → `http://crawler.local` works; 5 000-URL load scales workers 1 → 8 → 1 |
-| 5. Jenkins CI/CD | `Jenkinsfile`, pipeline job wired to webhook | Commit changing the frontend footer text → visible at `crawler.local` after refresh, no manual steps |
-| 6. ELK | Filebeat DaemonSet, Logstash pipeline, 5 Kibana dashboards | Dashboards show live data during a load run, including a killed worker |
-| 7. Demo hardening | `scripts/demo_*.sh`, `docs/DEMO_RUNBOOK.md`, report material | Full 9-demo dry run in one sitting, < 25 min |
+| Phase | Deliverable | Exit criterion | Status (2026-12-11) |
+|---|---|---|---|
+| 0. Repo skeleton | Layout, `.gitignore`, Makefile, README, docs; git init + push to `main` | Webhook delivery reaches Jenkins (job may be a no-op) | Done |
+| 1. Core app on Docker Compose | libs/common, migrations, scheduler, worker, api, testsite, frontend | `make up` → submit 1 000 testsite URLs in UI → all COMPLETED with titles; duplicates counted | Done |
+| 2. Tests | Unit + integration suites | `make test` green; integration proves claim race, dedup, idempotent persist, lease recovery, DLQ | Done (14 integration + 75 unit tests) |
+| 3. Ansible bootstrap | Roles from ARCHITECTURE §12 | `ansible-playbook site.yml -K --ask-vault-pass` on this machine yields: minikube up, KEDA running, ELK + Vault up, `sudo -u jenkins kubectl get nodes` works | Done; sudo layers (`host`, `cluster` RBAC) run by operator |
+| 4. Kubernetes deploy | Kustomize base/overlays, ScaledObject, HPA, Ingress, kafka-init/migrate Jobs | `kubectl apply -k deploy/k8s/overlays/minikube` → `http://crawler.local` works; 5 000-URL load scales workers 1 → 8 → 1 | Done (scaling 1→8→1 verified) |
+| 5. Jenkins CI/CD | `Jenkinsfile`, pipeline job wired to webhook | Commit changing the frontend footer text → visible at `crawler.local` after refresh, no manual steps | Pending Jenkins credential + job |
+| 6. ELK | Filebeat DaemonSet, Logstash pipeline, 5 Kibana dashboards | Dashboards show live data during a load run, including a killed worker | Done |
+| 7. Demo hardening | `scripts/demo_*.sh`, `docs/DEMO_RUNBOOK.md`, report material | Full 9-demo dry run in one sitting, < 25 min | Scripts + runbook done; full dry run pending |
 
 ## Phase 1 detail — build order inside the app
 
@@ -30,7 +30,7 @@ Companion to [ARCHITECTURE.md](ARCHITECTURE.md). Each phase ends with a verifiab
 
 | Level | Where it runs | Covers |
 |---|---|---|
-| Unit (pytest) | Jenkins, inside `python:3.12-slim` container per service | URL normalization table tests, HTML extraction fixtures, robots parsing, retry/backoff classification, API validation |
+| Unit (pytest) | Jenkins, inside each service's Docker `test` stage | URL normalization table tests, HTML extraction fixtures, robots parsing, retry/backoff classification, API validation |
 | Frontend (vitest) | Jenkins, `node:22` container | Components render, API client |
 | Integration (pytest + compose) | Jenkins on `main`, ephemeral compose project `ci-${BUILD_NUMBER}` | 50 concurrent claimers on one job → exactly 1 winner; same URL in 20 spellings → 1 row; double persist → 1 result; lease expiry → reaper → re-processed; always-500 page → FAILED + DLQ message |
 | Smoke | Jenkins after deploy | `GET /api/v1/version` returns the new build; submit 3 testsite URLs → COMPLETED within 60 s |

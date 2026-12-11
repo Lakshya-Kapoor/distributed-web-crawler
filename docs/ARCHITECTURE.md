@@ -93,7 +93,14 @@ submissions (
   accepted        int DEFAULT 0,  -- newly registered by scheduler
   duplicates      int DEFAULT 0,  -- already known (dedup hit)
   max_depth       smallint,
-  status          text            -- RECEIVED | REGISTERED
+  chunks_total    int,            -- Kafka messages the submission was split into
+  chunks_done     int DEFAULT 0,
+  status          text            -- RECEIVED | REGISTERED (all chunks registered)
+)
+
+submission_chunks (               -- makes a redelivered chunk a no-op (counters stay exact)
+  submission_id uuid, chunk_no int, processed_at timestamptz,
+  PRIMARY KEY (submission_id, chunk_no)
 )
 
 crawl_jobs (
@@ -175,7 +182,7 @@ Job state machine:
 - `crawl.jobs` keyed by **job_id, not domain**: the testsite is one domain, so domain keys would put all load on one partition and make the scaling demo impossible. Per-domain politeness is enforced in PostgreSQL instead (§7.4).
 - Partition count of `crawl.jobs` (8) = KEDA `maxReplicaCount` (8): every replica owns ≥1 partition; more replicas would sit idle.
 - Producers: `acks=all`, idempotent producer enabled, `linger.ms=10`.
-- Consumers: `enable.auto.commit=false`, `auto.offset.reset=earliest`, `max.poll.records=10`, cooperative-sticky assignor. Offsets committed **only after** each message in the batch reaches a durable DB outcome → at-least-once delivery.
+- Consumers: `enable.auto.commit=false`, `auto.offset.reset=earliest`. Workers process a **sliding window** of `WORKER_CONCURRENCY` messages; a partition's offset is committed only past the contiguous prefix of finished messages (`crawler_worker/offsets.py`), so a slow page never blocks the others and a crash never skips unfinished work → at-least-once delivery. On partition revocation (scale-down, rebalance) a worker drains in-flight jobs for those partitions and commits before giving them up (aiokafka's eager rebalance; the drain makes it safe).
 - Topics are created idempotently by a `kafka-init` Job (`--if-not-exists`).
 
 ---
@@ -195,18 +202,19 @@ Job state machine:
    UPDATE crawl_jobs
       SET status='PROCESSING', worker_id=$w, lease_token=gen_random_uuid(),
           lease_expires_at=now()+$lease, attempts=attempts+1, started_at=now()
-    WHERE id=$job AND available_at<=now()
+    WHERE id=$job AND available_at<=now() AND attempts<max_attempts
       AND (status='QUEUED' OR (status='PROCESSING' AND lease_expires_at<now()))
    RETURNING lease_token, attempts, url, depth, max_depth;
    ```
    0 rows → duplicate/stale delivery → log `claim_conflict`, ack, done.
 2. **robots.txt** from `domains` cache (TTL 1 h, refreshed by whichever worker finds it stale). Disallowed → `SKIPPED`.
 3. **Throttle slot** (§7.4). If the slot is >10 s away → release job back to `QUEUED` with `available_at=slot`, `enqueued_at=NULL`, attempts not counted → ack.
-4. **Fetch** with httpx: timeout 15 s, ≤5 redirects, body cap 2 MB, UA `SPE-Crawler/1.0 (+repo URL)`, SSRF guard (§10).
+4. **Renew the lease** (fenced) to cover the fetch, then **fetch** with httpx: timeout 15 s, ≤5 redirects (each hop re-checked), body cap 2 MB, UA `SPE-Crawler/1.0 (+repo URL)`, SSRF guard (§10).
 5. **Extract** (HTML only): title, meta description, canonical, language, og:* / robots meta / first h1, absolute normalized links (dedup, cap 500).
 6. **Persist** in one transaction, fenced by the lease token:
    ```sql
-   INSERT INTO crawl_results (...) VALUES (...) ON CONFLICT (job_id) DO NOTHING;
+   INSERT INTO crawl_results (...) VALUES (...)
+     ON CONFLICT (job_id) DO UPDATE ...;   -- one row per job; replaced only by a manual retry of a FAILED job
    UPDATE crawl_jobs SET status='COMPLETED', finished_at=now(), lease_token=NULL
     WHERE id=$job AND lease_token=$token;   -- 0 rows => lease lost => ROLLBACK, log lease_lost
    ```
@@ -219,7 +227,8 @@ Errors: retryable (timeout, connection error, 5xx, 429) → `QUEUED` with `avail
 - **Outbox relay**: `SELECT id,url,depth FROM crawl_jobs WHERE status='QUEUED' AND enqueued_at IS NULL AND available_at<=now() ORDER BY available_at LIMIT 500 FOR UPDATE SKIP LOCKED` → publish → `SET enqueued_at=now()`. Covers: first publication, retries after backoff, throttle deferrals, reaped jobs, and a crash between DB commit and Kafka publish.
 - **Lease reaper**: `PROCESSING` rows with `lease_expires_at < now()` → `QUEUED`/`enqueued_at=NULL` (or `FAILED` + DLQ if attempts exhausted).
 - **Link relay**: `crawl_results` with `links_published=false` older than 30 s → republish to `crawl.discovered` (registration is idempotent).
-- **Backpressure**: the relay stops publishing while `crawl.jobs` lag > `MAX_LAG` (default 5 000); the DB absorbs the backlog instead of Kafka.
+- **Stuck jobs**: `QUEUED` rows published more than 15 min ago but never claimed (lost message) are published again.
+- **Backpressure**: the relay only publishes while fewer than `MAX_IN_FLIGHT` (default 5 000) jobs are published-but-unclaimed (`status='QUEUED' AND enqueued_at IS NOT NULL`, ≈ the Kafka backlog); the DB absorbs the rest.
 
 ---
 
@@ -244,10 +253,10 @@ Errors: retryable (timeout, connection error, 5xx, 429) → `QUEUED` with `avail
 Lowercase scheme and host; IDNA-encode host; drop default ports (`:80`, `:443`); remove fragment; resolve `.`/`..`; empty path → `/`; sort query parameters; drop tracking params (`utm_*`, `gclid`, `fbclid`, `mc_*`); percent-encoding normalized to uppercase hex; reject non-http(s) and length > 2048.
 
 ### 7.2 Leases
-`LEASE_SECONDS` default 60 (demo overlay 20). Fetch timeout (15 s) + extraction is well below the lease, so no lease renewal is needed in v1.
+`LEASE_SECONDS` default 30 (20 in the minikube overlay, for quick crash-recovery demos). Right before fetching, the worker renews its lease to `LEASE_SECONDS + 2 × fetch timeout`, so a slow page cannot outlive its lease; a crashed worker's jobs are recovered within that window.
 
 ### 7.3 Worker concurrency
-Each pod processes a poll batch concurrently: `WORKER_CONCURRENCY=8` global semaphore and ≤2 in-flight requests per domain per pod.
+Each pod keeps at most `WORKER_CONCURRENCY=4` jobs in flight (sliding window, §5) and ≤2 requests per domain per pod (overridable per domain, §7.4).
 
 ### 7.4 Cluster-wide per-domain rate limiting (in PostgreSQL)
 ```sql
@@ -256,7 +265,7 @@ UPDATE domains
  WHERE domain=$d
 RETURNING next_allowed_at - make_interval(secs => crawl_delay_ms/1000.0) AS my_slot;
 ```
-Each worker reserves the next slot atomically and sleeps until it. `crawl_delay_ms` = max(default 1000 ms, robots `Crawl-delay`); the testsite domain is overridden to 20 ms via config so load demos aren't throttled.
+Each worker reserves the next slot atomically and sleeps until it. `crawl_delay_ms` = max(default 1000 ms, robots `Crawl-delay`). `DOMAIN_OVERRIDES=host:delay_ms:concurrency` overrides both (the in-cluster testsite uses `testsite:0:4` so load demos measure the crawler, not the throttle).
 
 ---
 
@@ -264,7 +273,8 @@ Each worker reserves the next slot atomically and sleeps until it. `crawl_delay_
 
 ### 8.1 Layout
 - Namespaces: `crawler` (app, Kafka, Postgres), `keda`, `logging` (Filebeat), `ingress-nginx` (addon).
-- Manifests: **Kustomize** (`deploy/k8s/base` + `overlays/minikube`, `overlays/demo`). Helm used only to install KEDA.
+- Manifests: **Kustomize** (`deploy/k8s/base` + `overlays/minikube`). Helm used only to install KEDA. Every pod sets `enableServiceLinks: false` (injected `KAFKA_PORT`/`POSTGRES_PORT` variables would otherwise clash with the apps' and the Kafka image's configuration).
+- `deploy/k8s/deploy.sh` is the single deploy path (Jenkins and manual): data tier (`-l tier=data`) → `db-migrate` Job → app tier → `rollout status`.
 - Ingress `crawler.local` → `frontend`; `/etc/hosts` entry pointing at `minikube ip` (added by Ansible).
 - Config via ConfigMap `crawler-config`; secrets via Secret `crawler-secrets` created by Jenkins from Vault (never committed).
 
@@ -280,7 +290,7 @@ Each worker reserves the next slot atomically and sleeps until it. `crawl_delay_
 | postgres | 100m/256Mi – 500m/512Mi | `pg_isready` | StatefulSet |
 
 ### 8.3 Autoscaling
-- **KEDA ScaledObject** `crawler-worker`: Kafka trigger, `bootstrapServers=kafka.crawler:9092`, `consumerGroup=crawler-workers`, `topic=crawl.jobs`, `lagThreshold=20`, `activationLagThreshold=5`, `allowIdleConsumers=false`, `pollingInterval=5`, `cooldownPeriod=60`, `minReplicaCount=1`, `maxReplicaCount=8`; HPA behavior: scale-up immediate (+4 pods / 15 s), scale-down stabilization 60 s.
+- **KEDA ScaledObject** `crawler-worker`: Kafka trigger, `bootstrapServers=kafka.crawler.svc.cluster.local:9092`, `consumerGroup=crawler-workers`, `topic=crawl.jobs`, `lagThreshold=20`, `activationLagThreshold=5`, `allowIdleConsumers=false`, `minReplicaCount=1`, `maxReplicaCount=8`; HPA behavior: scale-up immediate (+4 pods / 15 s), scale-down stabilization 60 s then −2 pods / 30 s. (Measured: 1 → 8 pods within 20 s of a 5 000-job backlog; ~57 jobs/s at 8 pods vs ~7 jobs/s at 1.)
 - **HPA** (CPU 70 %) on `api`, 2–4 replicas — covers the course's "Kubernetes HPA" advanced-feature mark explicitly (KEDA also produces an HPA under the hood).
 - To make lag build up visibly, testsite pages have 300–800 ms artificial latency.
 
@@ -313,7 +323,8 @@ Frontend pages: **Overview** (stat cards, throughput chart, lag gauge, live work
 
 ## 10. Security
 
-- **Secrets**: HashiCorp Vault (host, file storage, KV v2) holds DB credentials; Jenkins reads them with the HashiCorp Vault plugin and applies `crawler-secrets`. Docker Hub / GitHub creds stay in Jenkins credentials (`dockerhub-creds`, `github-creds`). Ansible secrets (Vault unseal key, root token) in **Ansible Vault**-encrypted `group_vars/all/vault.yml`.
+- **Secrets**: HashiCorp Vault (host, file storage, KV v2) holds DB credentials; Jenkins logs in with a read-only **AppRole** (policy `jenkins-crawler`: read `secret/data/crawler/*`) via the HashiCorp Vault plugin and applies `crawler-secrets`. Docker Hub / GitHub creds stay in Jenkins credentials (`dockerhub-creds`, `github-creds`). The source of the DB password is the **Ansible Vault**-encrypted `group_vars/all/vault.yml`; Vault's unseal key/root token and the AppRole secret are written by Ansible to gitignored 0600 files.
+- **Least-privilege deploys**: Jenkins' kubeconfig is a ServiceAccount token bound to `admin` in the `crawler` namespace only (+ KEDA ScaledObjects); Ansible verifies it cannot create resources in `kube-system`.
 - **SSRF guard**: workers resolve DNS and refuse private / loopback / link-local / cluster CIDRs unless the host is in `CRAWL_ALLOWLIST` (testsite only) — workers can't be used to probe Postgres/Kafka/Vault.
 - Containers run as non-root, read-only root filesystem where possible; images scanned with Trivy in CI (report, non-blocking).
 - Politeness: robots.txt honored, identifiable user agent, per-domain rate limit, body size cap.
@@ -324,8 +335,8 @@ Frontend pages: **Overview** (stat cards, throughput chart, lag gauge, live work
 
 - Every service logs **one JSON object per line** to stdout: `ts, level, service, version, pod, event, job_id, submission_id, url, domain, worker_id, attempt, http_status, duration_ms, error`.
 - Key events: `submission_received`, `jobs_registered`, `duplicates_skipped`, `job_published`, `job_claimed`, `claim_conflict`, `fetch_done`, `job_completed`, `job_retry_scheduled`, `job_failed_dlq`, `lease_lost`, `lease_reaped`, `robots_disallowed`, `throttle_deferred`, `worker_started`, `worker_draining`, `worker_stopped`.
-- Pipeline: Filebeat DaemonSet (k8s autodiscover + metadata) → Logstash on host `host.minikube.internal:5044` (JSON decode, drop noise, `[@metadata]` routing) → Elasticsearch index `crawler-logs-YYYY.MM.dd` → Kibana.
-- Kibana saved objects (versioned in `observability/kibana/*.ndjson`, imported by Ansible):
+- Pipeline: Filebeat DaemonSet (k8s autodiscover for namespaces `crawler` and `keda`) → Logstash on host `host.minikube.internal:5044` (JSON lines parsed into `app.*`, `@timestamp` from `app.ts`, level inferred for non-JSON lines) → Elasticsearch index `crawler-logs-YYYY.MM.dd` (typed by `observability/elasticsearch/index-template.json`) → Kibana.
+- Kibana saved objects are generated by `observability/kibana/build_dashboards.py` into `crawler-dashboards.ndjson` and imported by Ansible:
   1. **Crawling activity** — completions over time, split by pod; top domains; status codes.
   2. **Workers & scaling** — unique worker pods over time, worker start/stop events, claim conflicts.
   3. **Failures** — retries, DLQ entries, lease reaps, error messages table.
@@ -347,15 +358,17 @@ distributed-web-crawler/
 ├── libs/common/        shared Python package (crawler_common)
 ├── db/migrations/      001_init.sql, ...  (+ migrate runner image)
 ├── deploy/
-│   ├── compose/        docker-compose.yml (app dev env), platform.yml (ELK + Vault)
-│   ├── k8s/            base/, overlays/minikube, overlays/demo
+│   ├── compose/        docker-compose.yml (app dev/CI env), ci.override.yml
+│   ├── platform/       docker-compose.yml (ELK + Vault on the host), vault/config.hcl
+│   ├── k8s/            base/, overlays/minikube, jobs/db-migrate.yaml, deploy.sh, smoke-test.sh
 │   └── ansible/        inventory/, group_vars/, roles/, site.yml, ...
 ├── observability/      logstash/pipeline, filebeat/, kibana/*.ndjson
-├── scripts/            demo_*.sh, loadgen.py
+├── ci/                 changed-services.sh, integration-tests.sh (used by the Jenkinsfile)
+├── scripts/            demo_*.sh (one per required demonstration)
 ├── tests/integration/  claim race, dedup, idempotency, lease recovery (against compose stack)
 ├── Jenkinsfile
 ├── Makefile
-└── docs/               ARCHITECTURE.md, IMPLEMENTATION_PLAN.md, DEMO_RUNBOOK.md
+└── docs/               ARCHITECTURE.md, IMPLEMENTATION_PLAN.md, DEMO_RUNBOOK.md, JENKINS_SETUP.md
 ```
 
 ### Ansible roles
@@ -364,14 +377,16 @@ distributed-web-crawler/
 | `common` | Base packages (curl, jq, git, python3-venv, conntrack), sysctl (`vm.max_map_count=262144` for ES) |
 | `docker` | Ensure Docker Engine + compose plugin, add users (`lakshya-kapoor`, `jenkins`) to `docker` group |
 | `k8s_tools` | Pinned, checksum-verified kubectl, helm, minikube binaries |
-| `minikube` | Start profile (4 CPU, 5.5 GB), enable `ingress`, `metrics-server`; `/etc/hosts` entry `crawler.local` |
+| `minikube` | Start profile (4 CPU, 5.5 GB, Kubernetes v1.36.4), enable `ingress`, `metrics-server`; `/etc/hosts` entry `crawler.local` |
 | `keda` | Helm install KEDA (pinned chart) into `keda` |
-| `jenkins_agent` | kubeconfig + minikube certs for the `jenkins` user, kubectl/helm access check |
-| `platform_stack` | Deploy ELK + Vault via Compose on host |
-| `vault_bootstrap` | Init/unseal Vault, enable KV v2, write app secrets, create a Jenkins AppRole |
-| `kibana_dashboards` | Wait for Kibana, import saved objects |
+| `cluster_bootstrap` | Namespaces, `jenkins-deployer` ServiceAccount + namespace-scoped RBAC, kubeconfig for the `jenkins` user (verified with `kubectl auth can-i`) |
+| `platform_stack` | ELK + Vault via Compose on the host; Elasticsearch index template |
+| `vault_bootstrap` | Init/unseal Vault, KV v2, DB secret, read-only policy + AppRole for Jenkins |
+| `logging_agent` | Filebeat DaemonSet |
+| `kibana_dashboards` | Import data view, saved searches and dashboards |
+| `jenkins_job` | (optional, with an API token) create the `vault-approle` credential and the pipeline job |
 
-Playbooks: `site.yml` (everything), `bootstrap.yml` (host prep only), `platform.yml`, `teardown.yml`. Inventory targets `localhost` by default; a `deploy_hosts` group allows the same roles to prepare a remote VM.
+Playbook: `site.yml` with tags `host`, `cluster`, `platform`, `vault`, `filebeat`, `dashboards`, `jenkins` to run individual layers. Inventory targets `localhost` by default; a `deploy_hosts` group allows the same roles to prepare a remote VM.
 
 ---
 
@@ -390,4 +405,22 @@ Playbooks: `site.yml` (everything), `bootstrap.yml` (host prep only), `platform.
 | D9 | Kafka via raw manifests (`apache/kafka`, KRaft) | Bitnami images/charts no longer freely available; Strimzi too heavy |
 | D10 | Kustomize for app manifests, Helm only for KEDA | No templating language to learn; image tags set by Jenkins with `kustomize edit set image` |
 | D11 | crawl.jobs partitions = max replicas = 8 | RAM budget; idle consumers avoided |
-| D12 | Exact image/chart versions pinned in Phase 1 and recorded here | Reproducible builds |
+| D12 | Exact image/chart versions pinned (table below) | Reproducible builds |
+| D13 | selectolax **lexbor** backend | The modest backend was removed in selectolax 1.0 |
+| D14 | Sliding in-flight window + contiguous offset commits (instead of batch-then-commit) | Head-of-line blocking halved throughput in testing; window restored the theoretical rate |
+| D15 | Kubernetes v1.36.4 | Newest version KEDA 2.21 is tested against (1.34–1.36) |
+
+### Pinned versions
+
+| Component | Version |
+|---|---|
+| Python base image | `python:3.12.15-slim-bookworm` |
+| Node / nginx | `node:22.24.0-alpine3.24` / `nginx:1.30.9-alpine` |
+| React / Vite / Vitest / TypeScript | 19.3.1 / 7.3.8 / 4.0.18 / 5.9.3 |
+| FastAPI / asyncpg / aiokafka / httpx | 0.167.0 / 0.32.0 / 0.15.0 / 0.29.0 |
+| PostgreSQL / Kafka | `postgres:16.16-alpine` / `apache/kafka:4.2.2` (KRaft) |
+| Kubernetes / kubectl / minikube / Helm | v1.36.4 / v1.36.4 / v1.39.0 / v4.3.3 |
+| KEDA (Helm chart) | 2.21.1 |
+| Elasticsearch / Logstash / Kibana / Filebeat | 8.19.26 |
+| Vault | `hashicorp/vault:2.1.2` |
+| Trivy | `aquasec/trivy:0.75.0` |
